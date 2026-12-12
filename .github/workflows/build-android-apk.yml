@@ -4,7 +4,12 @@ name: Android APK
 # de Codemagic. Dispare manualmente em Actions > Android APK > Run workflow.
 #
 # O APK sai como artefato do run: aba do run > Artifacts >
-# appflowy-apk-<flavor>.
+# appflowy-apk-<flavor>-<abi>.
+#
+# Sobre 32 bits: o build.gradle do app trava abiFilters em arm64-v8a e a task
+# appflowy-core-dev-android do cargo-make so compila aarch64. Por isso o
+# caminho armv7 chama `cargo ndk -t armeabi-v7a` direto e troca o abiFilters
+# aqui no CI, sem alterar o repositorio.
 
 on:
   workflow_dispatch:
@@ -16,12 +21,19 @@ on:
           - debug
           - release
         default: debug
+      abi:
+        description: "ABI do APK (armv7 = 32 bits, roda em aparelhos antigos)"
+        type: choice
+        options:
+          - armv7
+          - arm64
+        default: armv7
 
 permissions:
   contents: read
 
 concurrency:
-  group: android-apk-${{ github.ref }}
+  group: android-apk-${{ github.ref }}-${{ inputs.abi }}
   cancel-in-progress: true
 
 env:
@@ -33,7 +45,7 @@ env:
 
 jobs:
   apk:
-    name: Build APK (${{ inputs.flavor }})
+    name: Build APK (${{ inputs.flavor }}, ${{ inputs.abi }})
     runs-on: ubuntu-latest
     timeout-minutes: 240
 
@@ -69,7 +81,8 @@ jobs:
       - name: Rust ${{ env.RUST_TOOLCHAIN }}
         run: |
           rustup toolchain install "${RUST_TOOLCHAIN}" --profile minimal \
-            --target aarch64-linux-android
+            --target aarch64-linux-android \
+            --target armv7-linux-androideabi
           rustup default "${RUST_TOOLCHAIN}"
           rustc --version
           cargo --version
@@ -109,22 +122,38 @@ jobs:
         run: |
           flutter doctor -v || true
           echo "NDK_HOME=$ANDROID_NDK_HOME"
+          rustup target list --installed
 
       - name: Gerar ferramentas de codegen
         working-directory: frontend
         run: cargo make appflowy-flutter-deps-tools
 
-      - name: Build do core Rust (debug)
-        if: inputs.flavor == 'debug'
+      # v7a: a task do cargo-make so faz aarch64, entao o cargo ndk vai direto
+      # e o crate-type vira cdylib (o Cargo.toml vem com staticlib).
+      - name: Build do core Rust (armv7)
+        if: inputs.abi == 'armv7'
+        working-directory: frontend/rust-lib
+        run: |
+          sed -i 's/crate-type = \["staticlib"\]/crate-type = ["cdylib"]/' dart-ffi/Cargo.toml
+          grep -n 'crate-type' dart-ffi/Cargo.toml
+          grep -q 'cdylib' dart-ffi/Cargo.toml || { echo "::error::crate-type nao virou cdylib"; exit 1; }
+          cargo ndk -t armeabi-v7a -o ./jniLibs build \
+            --features "dart,openssl_vendored" --package=dart-ffi
+          ls -la jniLibs/armeabi-v7a
+
+      - name: Build do core Rust (arm64)
+        if: inputs.abi == 'arm64'
         working-directory: frontend
         run: cargo make --profile development-android appflowy-core-dev-android
 
-      - name: Build do core Rust (release)
-        if: inputs.flavor == 'release'
-        working-directory: frontend
-        env:
-          FLUTTER_DESKTOP_FEATURES: "dart,openssl_vendored"
-        run: cargo make --profile production-android appflowy-core-dev-android
+      - name: Copiar libs nativas (armv7)
+        if: inputs.abi == 'armv7'
+        run: |
+          DEST=frontend/appflowy_flutter/android/app/src/main
+          rm -rf "$DEST/jniLibs"
+          cp -r frontend/rust-lib/jniLibs "$DEST/"
+          cp frontend/rust-lib/dart-ffi/binding.h "$DEST/Classes/binding.h"
+          find "$DEST/jniLibs" -type f
 
       - name: Code generation
         working-directory: frontend
@@ -135,10 +164,20 @@ jobs:
             cargo make --profile production-android code_generation
           fi
 
-      - name: Conferir libs nativas empacotadas
+      - name: Destravar ABI no Gradle
         run: |
-          ls -la frontend/appflowy_flutter/android/app/src/main/jniLibs/ || true
-          df -h
+          GRADLE=frontend/appflowy_flutter/android/app/build.gradle
+          if [ "${{ inputs.abi }}" = "armv7" ]; then
+            sed -i 's/abiFilters "arm64-v8a"/abiFilters "armeabi-v7a"/' "$GRADLE"
+          else
+            sed -i 's/abiFilters "armeabi-v7a"/abiFilters "arm64-v8a"/' "$GRADLE"
+          fi
+          grep -n 'abiFilters' "$GRADLE"
+          if [ "${{ inputs.abi }}" = "armv7" ]; then
+            grep -q 'abiFilters "armeabi-v7a"' "$GRADLE" || { echo "::error::abiFilters nao foi ajustado"; exit 1; }
+          else
+            grep -q 'abiFilters "arm64-v8a"' "$GRADLE" || { echo "::error::abiFilters nao foi ajustado"; exit 1; }
+          fi
 
       - name: flutter pub get
         working-directory: frontend/appflowy_flutter
@@ -147,12 +186,25 @@ jobs:
       - name: Build APK
         working-directory: frontend/appflowy_flutter
         run: |
-          flutter build apk --${{ inputs.flavor }} --target-platform android-arm64 --dart-define=ENVIRONMENT=production
+          if [ "${{ inputs.abi }}" = "armv7" ]; then
+            PLATFORM=android-arm
+          else
+            PLATFORM=android-arm64
+          fi
+          flutter build apk --${{ inputs.flavor }} --target-platform "$PLATFORM" \
+            --dart-define=ENVIRONMENT=production
+          df -h
+
+      - name: Conferir ABIs dentro do APK
+        run: |
+          APK=$(ls frontend/appflowy_flutter/build/app/outputs/flutter-apk/*.apk | head -1)
+          echo "APK: $APK"
+          unzip -l "$APK" | grep -E 'lib/.*\.so' || { echo "::error::APK sem libs nativas"; exit 1; }
 
       - name: Publicar APK
         uses: actions/upload-artifact@v4
         with:
-          name: appflowy-apk-${{ inputs.flavor }}
+          name: appflowy-apk-${{ inputs.flavor }}-${{ inputs.abi }}
           path: frontend/appflowy_flutter/build/app/outputs/flutter-apk/*.apk
           if-no-files-found: error
           retention-days: 14
