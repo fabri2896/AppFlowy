@@ -1,0 +1,156 @@
+name: Android APK
+
+# Build de APK do AppFlowy (fork) direto no GitHub Actions, sem depender
+# de Codemagic. Dispare manualmente em Actions > Android APK > Run workflow.
+#
+# O APK sai como artefato do run: aba do run > Artifacts >
+# appflowy-apk-<flavor>.
+
+on:
+  workflow_dispatch:
+    inputs:
+      flavor:
+        description: "Tipo de build (debug e mais rapido; release demora bem mais)"
+        type: choice
+        options:
+          - debug
+          - release
+        default: debug
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  FLUTTER_VERSION: "3.27.4"
+  RUST_TOOLCHAIN: "1.85.0"
+  NDK_VERSION: "24.0.8215888"
+  CMAKE_VERSION: "3.22.1"
+
+jobs:
+  apk:
+    name: Build APK (${{ inputs.flavor }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+
+    steps:
+      - name: Liberar espaco em disco
+        run: |
+          sudo rm -rf /usr/share/dotnet
+          sudo rm -rf /opt/ghc
+          sudo rm -rf /usr/local/share/boost
+          sudo rm -rf /opt/hostedtoolcache/CodeQL
+          sudo rm -rf "$AGENT_TOOLSDIRECTORY" || true
+          sudo docker image prune --all --force || true
+          df -h
+
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Flutter ${{ env.FLUTTER_VERSION }}
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+
+      - name: Rust ${{ env.RUST_TOOLCHAIN }}
+        run: |
+          rustup toolchain install "${RUST_TOOLCHAIN}" --profile minimal \
+            --target aarch64-linux-android
+          rustup default "${RUST_TOOLCHAIN}"
+          rustc --version
+          cargo --version
+
+      - name: Android SDK, NDK e CMake
+        run: |
+          SDKMGR="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKMGR" --licenses > /dev/null 2>&1 || true
+          "$SDKMGR" --install \
+            "platform-tools" \
+            "platforms;android-35" \
+            "build-tools;35.0.0" \
+            "ndk;${NDK_VERSION}" \
+            "cmake;${CMAKE_VERSION}"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=$ANDROID_HOME/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
+          ls "$ANDROID_HOME/ndk"
+
+      - name: Dependencias do sistema
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommendeds \
+            build-essential clang libssl-dev pkg-config ninja-build cmake \
+            libgtk-3-dev libkeybinder-3.0-dev libnotify-dev
+
+      - name: Ferramentas de build (cargo-make, cargo-ndk, duckscript)
+        run: |
+          cargo install cargo-make --version 0.37.18 --locked
+          cargo install cargo-ndk --locked
+          cargo install duckscript_cli --locked
+          cargo make --version
+          cargo ndk --version
+
+      - name: Diagnostico
+        run: |
+          flutter doctor -v || true
+          echo "NDK_HOME=$ANDROID_NDK_HOME"
+  
+      - name: Gerar ferramentas de codegen
+        working-directory: frontend
+        run: cargo make appflowy-flutter-deps-tools
+
+      - name: Build do core Rust (debug)
+        if: inputs.flavor == 'debug'
+        working-directory: frontend
+        run: cargo make --profile development-android appflowy-core-dev-android
+
+      - name: Build do core Rust (release)
+        if: inputs.flavor == 'release'
+        working-directory: frontend
+        env:
+          FLUTTER_DESKTOP_FEATURES: "dart,openssl_vendored"
+        run: cargo make --profile production-android appflowy-core-dev-android
+
+      - name: Code generation
+        working-directory: frontend
+        run: |
+          if [ "${{ inputs.flavor }}" = "debug" ]; then
+            cargo make --profile development-android code_generation
+          else
+            cargo make --profile production-android code_generation
+          fi
+
+      - name: Conferir libs nativas empacotadas
+        run: |
+          ls -la frontend/appflowy_flutter/android/app/src/main/jniLibs/ || true
+          df -h
+
+      - name: flutter pub get
+        working-directory: frontend/appflowy_flutter
+        run: flutter pub get
+
+      - name: Build APK
+        working-directory: frontend/appflowy_flutter
+        run: |
+          flutter build apk --${{ inputs.flavor }} --target-platform android-arm64 --dart-define=ENVIRONMENT=production
+
+      - name: Publicar APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: appflowy-apk-${{ inputs.flavor }}
+          path: frontend/appflowy_flutter/build/app/outputs/flutter-apk/*.apk
+          if-no-files-found: error
+          retention-days: 14
