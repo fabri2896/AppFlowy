@@ -132,7 +132,12 @@ jobs:
 
       - name: Gerar ferramentas de codegen
         working-directory: frontend
-        run: cargo make appflowy-flutter-deps-tools
+        run: |
+          cargo make appflowy-flutter-deps-tools
+          # O protoc-gen-dart e instalado aqui (~/.pub-cache/bin) e o codegen
+          # do Rust o procura no PATH via `command -v protoc-gen-dart`.
+          echo "$HOME/.pub-cache/bin" >> "$GITHUB_PATH"
+          ls "$HOME/.pub-cache/bin" || true
 
       # O CMakeLists do app copia libc++_shared.so para arm64-v8a, armeabi-v7a
       # e x86_64 num file(COPY) de topo. Se qualquer caminho faltar, o
@@ -165,6 +170,14 @@ jobs:
 
       - name: Compilar core Rust para armeabi-v7a
         working-directory: frontend/rust-lib
+        env:
+          # O codegen (flowy-codegen/src/protobuf_file/mod.rs) so gera os
+          # .pb.dart quando estas duas variaveis existem; sem elas ele
+          # imprime "skip generate dart pb" e o flutter build apk quebra
+          # depois por falta dos arquivos. O cargo-make define as duas, mas
+          # aqui chamamos cargo ndk direto para poder escolher o ABI v7a.
+          CARGO_MAKE_WORKING_DIRECTORY: ${{ github.workspace }}/frontend
+          FLUTTER_FLOWY_SDK_PATH: appflowy_flutter/packages/appflowy_backend
         run: |
           sed -i 's/crate-type = \["staticlib"\]/crate-type = ["cdylib"]/' dart-ffi/Cargo.toml
           grep -n 'crate-type' dart-ffi/Cargo.toml
@@ -187,6 +200,17 @@ jobs:
           find "$DEST/jniLibs" -type f
           test -f "$DEST/jniLibs/armeabi-v7a/libdart_ffi.so" \
             || { echo "::error::libdart_ffi.so nao foi gerada"; exit 1; }
+
+      - name: Conferir protobuf Dart gerado
+        run: |
+          DIR=frontend/appflowy_flutter/packages/appflowy_backend/lib/protobuf
+          echo "--- conteudo:"
+          ls "$DIR" 2>/dev/null | head -10 || true
+          test -f "$DIR/flowy-folder/view.pb.dart" \
+            || { echo "::error::protobuf Dart nao foi gerado (FLUTTER_FLOWY_SDK_PATH?)"; exit 1; }
+          test -f "$DIR/flowy-error/errors.pb.dart" \
+            || { echo "::error::protobuf Dart incompleto"; exit 1; }
+          echo "OK: protobuf Dart gerado"
 
       - name: Code generation
         working-directory: frontend
