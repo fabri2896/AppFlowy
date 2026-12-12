@@ -178,10 +178,51 @@ jobs:
           # aqui chamamos cargo ndk direto para poder escolher o ABI v7a.
           CARGO_MAKE_WORKING_DIRECTORY: ${{ github.workspace }}/frontend
           FLUTTER_FLOWY_SDK_PATH: appflowy_flutter/packages/appflowy_backend
+          # So para o link do alvo Android; RUSTFLAGS global quebraria os
+          # build scripts (compilados para o host, sem liblog).
+          CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_RUSTFLAGS: "-C link-arg=-llog"
         run: |
           sed -i 's/crate-type = \["staticlib"\]/crate-type = ["cdylib"]/' dart-ffi/Cargo.toml
           grep -n 'crate-type' dart-ffi/Cargo.toml
           grep -q 'cdylib' dart-ffi/Cargo.toml || { echo "::error::crate-type nao virou cdylib"; exit 1; }
+
+          # Panic hook -> logcat. O stderr do app Android vai para /dev/null,
+          # entao um panic em Rust aborta (SIGABRT) sem deixar mensagem.
+          # O construtor .init_array instala o hook no dlopen da lib.
+          cat >> dart-ffi/src/lib.rs <<'RUSTEOF'
+
+// === injetado pelo CI: panic hook -> logcat ===
+#[cfg(target_os = "android")]
+mod ci_panic_log {
+    use std::ffi::CString;
+
+    extern "C" {
+        fn __android_log_print(prio: i32, tag: *const u8, fmt: *const u8, ...) -> i32;
+    }
+
+    fn emit(prio: i32, msg: &str) {
+        if let Ok(c) = CString::new(msg) {
+            unsafe {
+                __android_log_print(prio, b"RUSTPANIC\0".as_ptr(), b"%s\0".as_ptr(), c.as_ptr());
+            }
+        }
+    }
+
+    extern "C" fn ci_init() {
+        std::panic::set_hook(Box::new(|info| {
+            let bt = std::backtrace::Backtrace::force_capture();
+            emit(6, &format!("PANIC: {}\nBACKTRACE:\n{}", info, bt));
+        }));
+        emit(4, "panic hook instalado");
+    }
+
+    #[used]
+    #[link_section = ".init_array"]
+    static CI_INIT: extern "C" fn() = ci_init;
+}
+RUSTEOF
+          grep -c "ci_panic_log" dart-ffi/src/lib.rs
+          tail -5 dart-ffi/src/lib.rs
 
           FLAGS=""
           if [ "${{ inputs.flavor }}" = "release" ]; then FLAGS="--release"; fi
