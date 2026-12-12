@@ -191,36 +191,36 @@ jobs:
           # O construtor .init_array instala o hook no dlopen da lib.
           cat >> dart-ffi/src/lib.rs <<'RUSTEOF'
 
-// === injetado pelo CI: panic hook -> logcat ===
-#[cfg(target_os = "android")]
-mod ci_panic_log {
-    use std::ffi::CString;
+          // === injetado pelo CI: panic hook -> logcat ===
+          #[cfg(target_os = "android")]
+          mod ci_panic_log {
+              use std::ffi::CString;
 
-    extern "C" {
-        fn __android_log_print(prio: i32, tag: *const u8, fmt: *const u8, ...) -> i32;
-    }
+              extern "C" {
+                  fn __android_log_print(prio: i32, tag: *const u8, fmt: *const u8, ...) -> i32;
+              }
 
-    fn emit(prio: i32, msg: &str) {
-        if let Ok(c) = CString::new(msg) {
-            unsafe {
-                __android_log_print(prio, b"RUSTPANIC\0".as_ptr(), b"%s\0".as_ptr(), c.as_ptr());
-            }
-        }
-    }
+              fn emit(prio: i32, msg: &str) {
+                  if let Ok(c) = CString::new(msg) {
+                      unsafe {
+                          __android_log_print(prio, b"RUSTPANIC\0".as_ptr(), b"%s\0".as_ptr(), c.as_ptr());
+                      }
+                  }
+              }
 
-    extern "C" fn ci_init() {
-        std::panic::set_hook(Box::new(|info| {
-            let bt = std::backtrace::Backtrace::force_capture();
-            emit(6, &format!("PANIC: {}\nBACKTRACE:\n{}", info, bt));
-        }));
-        emit(4, "panic hook instalado");
-    }
+              extern "C" fn ci_init() {
+                  std::panic::set_hook(Box::new(|info| {
+                      let bt = std::backtrace::Backtrace::force_capture();
+                      emit(6, &format!("PANIC: {}\nBACKTRACE:\n{}", info, bt));
+                  }));
+                  emit(4, "panic hook instalado");
+              }
 
-    #[used]
-    #[link_section = ".init_array"]
-    static CI_INIT: extern "C" fn() = ci_init;
-}
-RUSTEOF
+              #[used]
+              #[link_section = ".init_array"]
+              static CI_INIT: extern "C" fn() = ci_init;
+          }
+          RUSTEOF
           grep -c "ci_panic_log" dart-ffi/src/lib.rs
           tail -5 dart-ffi/src/lib.rs
 
