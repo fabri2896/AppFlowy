@@ -270,6 +270,16 @@ jobs:
           grep -q 'abiFilters "armeabi-v7a"' "$GRADLE" \
             || { echo "::error::abiFilters nao foi ajustado"; exit 1; }
 
+      - name: Preservar simbolos de debug nas .so
+        run: |
+          GRADLE=frontend/appflowy_flutter/android/app/build.gradle
+          # O AGP remove as .so ao empacotar, e sem simbolos o backtrace do
+          # panic vem todo como <unknown>. Linha imperativa evita mexer no
+          # bloco android {} inteiro.
+          grep -q "keepDebugSymbols" "$GRADLE" || \
+            echo 'android.packaging.jniLibs.keepDebugSymbols.add("**/*.so")' >> "$GRADLE"
+          tail -3 "$GRADLE"
+
       - name: flutter pub get
         working-directory: frontend/appflowy_flutter
         run: flutter pub get
@@ -286,6 +296,7 @@ jobs:
           APK=$(ls frontend/appflowy_flutter/build/app/outputs/flutter-apk/*.apk | head -1)
           echo "APK: $APK"
           unzip -l "$APK" | grep -E 'lib/.*\.so' || { echo "::error::APK sem libs nativas"; exit 1; }
+          unzip -l "$APK" | grep -E 'lib/armeabi-v7a/libdart_ffi' || true
           unzip -l "$APK" | grep -q 'lib/armeabi-v7a/' \
             || { echo "::error::APK nao tem armeabi-v7a"; exit 1; }
           if unzip -l "$APK" | grep -q 'lib/arm64-v8a/'; then
